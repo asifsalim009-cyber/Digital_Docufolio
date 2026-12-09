@@ -55,9 +55,22 @@ const isDocumentOwnerProfile = (ownerName?: string, profile?: UserProfile): bool
     const ownerParts = cleanOwner.split(/\s+/).filter(p => p.length >= 2);
     const profileParts = profileFullName.split(/\s+/).filter(p => p.length >= 2);
 
-    const matchingParts = ownerParts.filter(part => profileParts.includes(part));
-    if (profileParts.length >= 2 && matchingParts.length >= 2) return true;
-    if (profileParts.length === 1 && matchingParts.length >= 1) return true;
+    // Require ALL name parts to match, or both first and last name to match exactly.
+    // Never classify as 'Self' if only 1 word (e.g. shared surname) matches while first name is different.
+    if (ownerParts.length > 1 && profileParts.length > 1) {
+      const allPartsMatch = ownerParts.every(part => profileParts.includes(part));
+      if (allPartsMatch) return true;
+
+      const firstNameMatch = ownerParts[0] === profileParts[0];
+      const lastNameMatch = ownerParts[ownerParts.length - 1] === profileParts[profileParts.length - 1];
+      if (firstNameMatch && lastNameMatch) return true;
+
+      return false;
+    }
+
+    if (ownerParts.length === 1 && profileParts.length === 1) {
+      return ownerParts[0] === profileParts[0];
+    }
   }
 
   return false;
@@ -279,19 +292,53 @@ const Wallet: React.FC<WalletProps> = ({
 
   // --- AI Logic ---
 
-  const compressImageForScan = (base64Url: string, maxWidth = 1200, maxHeight = 1200, quality = 0.85): Promise<{ base64Data: string; mimeType: string }> => {
+  const formatCleanErrorMessage = (error: any, fallback: string = "Could not extract details automatically."): string => {
+    if (!error) return fallback;
+    const raw = typeof error === 'string' ? error : (error?.message || "");
+    if (!raw) return fallback;
+    if (raw.includes('{') && raw.includes('error')) {
+      try {
+        const jsonStart = raw.indexOf('{');
+        const parsed = JSON.parse(raw.substring(jsonStart));
+        if (parsed?.error?.message) {
+          return parsed.error.message;
+        }
+      } catch (e) {}
+    }
+    return raw;
+  };
+
+  const compressImageForScan = (base64Url: string, maxWidth = 500, maxHeight = 500, quality = 0.50): Promise<{ base64Data: string; mimeType: string }> => {
     return new Promise((resolve) => {
+      if (!base64Url || typeof base64Url !== 'string') {
+        return resolve({ base64Data: '', mimeType: 'image/jpeg' });
+      }
+
+      if (base64Url.length < 100000) {
+        const parts = base64Url.split(',');
+        const raw = parts.length > 1 ? parts[1] : parts[0];
+        const mime = base64Url.startsWith('data:') ? (base64Url.split(';')[0].split(':')[1] || 'image/jpeg') : 'image/jpeg';
+        return resolve({ base64Data: raw, mimeType: mime });
+      }
+
       const parts = base64Url.split(',');
       const rawData = parts.length > 1 ? parts[1] : parts[0];
       const initialMime = base64Url.startsWith('data:') ? (base64Url.split(';')[0].split(':')[1] || 'image/jpeg') : 'image/jpeg';
 
       if (typeof window === 'undefined' || typeof document === 'undefined') {
-        return resolve({ base64Data: rawData, mimeType: initialMime });
+        return resolve({ base64Data: rawData.substring(0, 300000), mimeType: initialMime });
       }
 
       const img = new Image();
       img.crossOrigin = 'anonymous';
+
+      const timer = setTimeout(() => {
+        console.warn("Canvas compression timed out, using fallback payload");
+        resolve({ base64Data: rawData.substring(0, 300000), mimeType: initialMime });
+      }, 3000);
+
       img.onload = () => {
+        clearTimeout(timer);
         let width = img.width;
         let height = img.height;
 
@@ -306,24 +353,27 @@ const Wallet: React.FC<WalletProps> = ({
         }
 
         const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
+        canvas.width = Math.max(width, 1);
+        canvas.height = Math.max(height, 1);
         const ctx = canvas.getContext('2d');
         if (!ctx) {
-          return resolve({ base64Data: rawData, mimeType: initialMime });
+          return resolve({ base64Data: rawData.substring(0, 300000), mimeType: initialMime });
         }
 
-        ctx.drawImage(img, 0, 0, width, height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
         const compressedDataUrl = canvas.toDataURL('image/jpeg', quality);
         const compressedParts = compressedDataUrl.split(',');
         resolve({ base64Data: compressedParts[1] || compressedParts[0], mimeType: 'image/jpeg' });
       };
 
       img.onerror = () => {
-        resolve({ base64Data: rawData, mimeType: initialMime });
+        clearTimeout(timer);
+        resolve({ base64Data: rawData.substring(0, 300000), mimeType: initialMime });
       };
 
-      img.src = base64Url.startsWith('data:') ? base64Url : `data:${initialMime};base64,${rawData}`;
+      img.src = base64Url.startsWith('data:') || base64Url.startsWith('blob:') || base64Url.startsWith('http')
+        ? base64Url
+        : `data:${initialMime};base64,${rawData}`;
     });
   };
 
@@ -342,8 +392,8 @@ const Wallet: React.FC<WalletProps> = ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ image: compressed.base64Data, mimeType: compressed.mimeType, supportedTypes })
-      });
-      
+      }, 60000);
+
       if (!res.ok) {
          const errData = await res.json().catch(() => ({}));
          throw new Error(errData.error || "Failed to scan document via server. Please try again.");
@@ -473,9 +523,9 @@ const Wallet: React.FC<WalletProps> = ({
       if (msg.includes("quota") || msg.includes("resource_exhausted") || msg.includes("rate") || msg.includes("limit") || msg.includes("permission") || msg.includes("unauthenticated") || msg.includes("429") || msg.includes("403") || msg.includes("401") || error?.status === 403 || error?.status === 401 || error?.status === 429) {
         setScanMessage("API limit or permission error. Please enter details manually.");
       } else {
-        setScanMessage(error?.message || "Could not extract details automatically.");
+        setScanMessage(formatCleanErrorMessage(error, "Could not extract details automatically. Please enter details manually."));
       }
-      setTimeout(() => setScanMessage(null), 5000);
+      setTimeout(() => setScanMessage(null), 6000);
     } finally {
       setIsScanning(false);
     }
@@ -551,7 +601,7 @@ const Wallet: React.FC<WalletProps> = ({
         if (isRateOrPerm) {
             setScanMessage("API limit or permission reached.");
         } else {
-            setScanMessage("Failed to update details.");
+            setScanMessage(formatCleanErrorMessage(e, "Failed to update details. Please enter details manually."));
         }
     } finally {
         setIsScanning(false);
@@ -863,15 +913,16 @@ const Wallet: React.FC<WalletProps> = ({
     const isBiz = isBusinessNature(currentOwner, docData.type, docData.customName) || docData.relation === RelationType.BUSINESS || (docData.relation as string) === 'BUSINESS';
 
     let docOwner = currentOwner;
-    let docRelation = docData.relation || 'SELF';
+    let docRelation = docData.relation || RelationType.OTHER;
 
     if (isBiz) {
       docOwner = currentOwner === 'Self' ? (profile?.companyName || 'Business') : currentOwner;
       docRelation = RelationType.BUSINESS;
-    } else if (isOwner) {
+    } else if (isOwner && (currentOwner.toLowerCase() === 'self' || (profile?.fullName && currentOwner.toLowerCase() === profile.fullName.trim().toLowerCase()))) {
       docOwner = 'Self';
       docRelation = 'SELF';
     } else {
+      docOwner = currentOwner || 'Other';
       if (docRelation === 'SELF' || !docRelation) {
         docRelation = RelationType.OTHER;
       }

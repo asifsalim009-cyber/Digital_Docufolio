@@ -108,6 +108,7 @@ export interface UserProfile {
   companySize?: string;
   googleCalendarConnected?: boolean;
   biometricEnabled?: boolean;
+  hasWindowsDesktopAddon?: boolean;
   aiCreditsRemaining?: number;
   aiCreditsTotal?: number;
   biometricCredentialId?: string;

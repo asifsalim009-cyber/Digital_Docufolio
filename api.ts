@@ -11,26 +11,36 @@ export const getApiBaseUrl = (): string => {
     }
   }
 
-  // When running inside Android/iOS native APK container
-  if (Capacitor.isNativePlatform()) {
-    const envUrl = import.meta.env.VITE_BACKEND_URL;
-    return (envUrl || "https://digital-docufolio-backend-git-393681011941.europe-west1.run.app").trim().replace(/\/$/, '');
+  const envUrl = import.meta.env.VITE_BACKEND_URL;
+  if (envUrl && envUrl.trim()) {
+    return envUrl.trim().replace(/\/$/, '');
   }
 
-  // Running in web browser on the same host
-  return '';
+  // Always route API calls to the live Cloud Run backend
+  return CLOUD_RUN_BACKEND_URL;
 };
 
-export const apiFetch = async (endpoint: string, options?: RequestInit): Promise<Response> => {
+export const apiFetch = async (endpoint: string, options?: RequestInit, timeoutMs = 35000): Promise<Response> => {
   const base = getApiBaseUrl();
   const cleanEndpoint = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
   const fullUrl = base ? `${base}${cleanEndpoint}` : cleanEndpoint;
 
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
   try {
-    const res = await fetch(fullUrl, options);
+    const res = await fetch(fullUrl, {
+      ...options,
+      signal: options?.signal || controller.signal
+    });
+    clearTimeout(timeoutId);
     return res;
   } catch (err: any) {
+    clearTimeout(timeoutId);
     console.error(`API fetch error calling ${fullUrl}:`, err);
+    if (err?.name === 'AbortError') {
+      throw new Error(`AI scanning request timed out after ${Math.round(timeoutMs / 1000)} seconds. Please try again or enter details manually.`);
+    }
     throw new Error(
       `Network connection failed. Please check your internet connection or backend server status.`
     );
@@ -40,7 +50,7 @@ export const apiFetch = async (endpoint: string, options?: RequestInit): Promise
 export const checkAiBackendHealth = async (): Promise<{ ok: boolean; url: string; error?: string }> => {
   const url = getApiBaseUrl();
   try {
-    const res = await apiFetch('/api/health');
+    const res = await apiFetch('/api/health', undefined, 5000);
     if (res.ok) {
       return { ok: true, url: url || 'Current Web Host' };
     }

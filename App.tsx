@@ -706,8 +706,14 @@ const App: React.FC = () => {
                    tasks={tasks}
                    isFullscreen={isFullscreen}
                    onToggleFullscreen={toggleFullscreen}
-                   onUpgrade={(plan) => {
-                     handleUpdateProfile({ ...profile, plan, subscriptionStatus: "active", lastPaymentDate: new Date().toISOString() });
+                   onUpgrade={(plan, includeDesktopAddon) => {
+                     handleUpdateProfile({
+                       ...profile,
+                       plan,
+                       hasWindowsDesktopAddon: includeDesktopAddon !== undefined ? includeDesktopAddon : (profile.hasWindowsDesktopAddon || false),
+                       subscriptionStatus: "active",
+                       lastPaymentDate: new Date().toISOString()
+                     });
                      setTimeout(() => {
                        window.location.reload();
                      }, 800);

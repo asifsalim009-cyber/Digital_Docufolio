@@ -7,19 +7,22 @@ const isQuotaOrAuthError = (error: any): boolean => {
   const msg = (typeof error === 'string' ? error : (error?.message || JSON.stringify(error) || "")).toLowerCase();
   return (
     error?.status === 429 ||
-    error?.status === 403 ||
+    error?.status === 402 ||
     error?.status === 401 ||
     error?.error?.code === 429 ||
-    error?.error?.code === 403 ||
+    error?.error?.code === 402 ||
     error?.error?.code === 401 ||
     msg.includes('quota') ||
     msg.includes('resource_exhausted') ||
-    msg.includes('rate') ||
+    msg.includes('prepayment') ||
+    msg.includes('depleted') ||
+    msg.includes('rate limit') ||
     msg.includes('429') ||
-    msg.includes('exceeded') ||
+    msg.includes('402') ||
     msg.includes('unauthenticated') ||
-    msg.includes('permission') ||
-    msg.includes('invalid authentication')
+    msg.includes('invalid authentication') ||
+    msg.includes('invalid api key') ||
+    msg.includes('api key not valid')
   );
 };
 
@@ -61,35 +64,81 @@ function normalizeToIsoDate(dateStr: string): string {
   return '';
 }
 
+/**
+ * Strips data URL prefixes (data:image/jpeg;base64,) to extract clean raw base64 data.
+ */
+function cleanBase64Payload(raw: string): string {
+  if (!raw || typeof raw !== 'string') return '';
+  if (raw.includes(',')) {
+    return raw.split(',')[1];
+  }
+  return raw.trim();
+}
+
+/**
+ * Safely parses JSON response text from Gemini API, handling code block backticks if present.
+ */
+function parseGeminiJson(rawText: string): any {
+  if (!rawText) return {};
+  const cleaned = rawText.replace(/```json/gi, '').replace(/```/g, '').trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch (e) {
+    console.warn("Raw Gemini JSON parse failed, returning fallback:", e);
+    return {};
+  }
+}
+
+function formatExpressError(error: any, fallbackMessage: string): string {
+  if (!error) return fallbackMessage;
+  const rawMsg = typeof error === 'string' ? error : (error?.message || "");
+  if (!rawMsg) return fallbackMessage;
+  if (rawMsg.includes('{') && rawMsg.includes('error')) {
+    try {
+      const jsonStart = rawMsg.indexOf('{');
+      const parsed = JSON.parse(rawMsg.substring(jsonStart));
+      if (parsed?.error?.message) {
+        return parsed.error.message;
+      }
+    } catch (e) {}
+  }
+  return rawMsg;
+}
+
 const generateContentWithRetry = async (ai: any, primaryModel: string, params: any) => {
-  // Valid, modern, high-capacity models queue according to current Gemini SDK guidelines.
-  const modelQueue = Array.from(new Set([primaryModel, 'gemini-2.5-flash', 'gemini-3.8-flash', 'gemini-3.1-flash-lite'])).filter(Boolean);
+  // Model queue with multiple active Gemini flash models for instant fallback during high demand spikes
+  const modelQueue = Array.from(new Set([
+    primaryModel,
+    'gemini-2.5-flash',
+    'gemini-3.8-flash',
+    'gemini-flash-latest',
+    'gemini-3.5-flash',
+    'gemini-2.5-flash-lite'
+  ])).filter(Boolean);
+
   let lastError: any = null;
 
   for (const model of modelQueue) {
     try {
       const { model: _, ...restParams } = params;
-      return await ai.models.generateContent({ ...restParams, model });
+      const result: any = await ai.models.generateContent({ ...restParams, model });
+      return result;
     } catch (error: any) {
       lastError = error;
-      const msg = (error?.message || (typeof error === 'string' ? error : JSON.stringify(error) || '')).toLowerCase();
-      const isBusy = error?.status === 503 || msg.includes('503') || msg.includes('unavailable') || msg.includes('high demand') || msg.includes('overloaded');
-      const isRateLimit = isQuotaOrAuthError(error);
+      const msg = (typeof error === 'string' ? error : (error?.message || JSON.stringify(error) || "")).toLowerCase();
+      console.warn(`Model ${model} execution error:`, error?.message || error);
 
-      if (isBusy) {
-        console.warn(`Model ${model} is experiencing high demand (503). Instantly switching to fallback model...`);
-        continue;
+      // If API key is invalid or unauthorized, stop retrying
+      if (msg.includes('invalid api key') || msg.includes('unauthenticated') || error?.status === 401) {
+        throw error;
       }
-
-      if (isRateLimit) {
-        console.warn(`Model ${model} rate limited or quota error. Trying fallback model...`);
-        continue;
-      }
-
+      // For high demand spikes or 429/402 limits, fall back instantly to the next model in queue
       continue;
     }
   }
-  throw lastError || new Error("AI service is currently experiencing high demand. Please try again in a moment.");
+
+  const cleanMessage = formatExpressError(lastError, "AI scanning service is currently experiencing high demand. Please try again in a moment.");
+  throw new Error(cleanMessage);
 };
 
 async function startServer() {
@@ -110,6 +159,10 @@ async function startServer() {
   app.use(express.json({ limit: "50mb" }));
 
   // API routes FIRST
+  app.get("/health", (req, res) => {
+    res.json({ status: "ok" });
+  });
+
   app.get("/api/health", (req, res) => {
     res.json({ status: "ok" });
   });
@@ -122,70 +175,50 @@ async function startServer() {
       }
 
       if (!process.env.GEMINI_API_KEY) {
-        return res.status(401).json({ error: "API key is missing on the server. Please configure GEMINI_API_KEY." });
+        return res.status(401).json({ error: "GEMINI_API_KEY is missing on the server. Please configure GEMINI_API_KEY." });
       }
 
+      const cleanImage = cleanBase64Payload(image);
+
       const ai = new GoogleGenAI({
-        apiKey: process.env.GEMINI_API_KEY,
-        httpOptions: {
-          headers: {
-            'User-Agent': 'aistudio-build',
-          }
-        }
+        apiKey: process.env.GEMINI_API_KEY
       });
 
       const response = await generateContentWithRetry(ai, 'gemini-2.5-flash', {
         contents: [
           {
-            text: "Extract receipt or bank statement details: the total amount (as a number), the recipient or sender name, date of transaction (YYYY-MM-DD), time if available (HH:mm AM/PM), payment method used (e.g. Cash, Card, M-PESA, Bank Transfer), and a reference number if present. Also determine if this transaction is 'income' (money received/added to account) or 'expense' (money spent/deducted). If it's a receipt with itemized purchases, extract a list of purchased items (name and amount). If something is missing, leave it empty or 0 for amount."
+            text: `Extract receipt or bank statement details into a single valid JSON object with keys:
+- "amount": Total amount in numbers (or 0)
+- "recipient": Name of merchant or recipient
+- "date": Date of transaction in YYYY-MM-DD
+- "time": Time of transaction or ""
+- "paymentMethod": Method e.g. Cash, Card, M-PESA
+- "reference": Receipt or transaction reference
+- "type": Either "income" or "expense"
+- "purchasedItems": Array of [{ "name": string, "amount": number }]
+
+Return ONLY raw valid JSON.`
           },
           {
             inlineData: {
-              data: image,
+              data: cleanImage,
               mimeType: mimeType
             }
           }
-        ],
-        config: {
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              amount: { type: Type.NUMBER, description: "Total amount in numbers" },
-              recipient: { type: Type.STRING, description: "Name of the store, person, recipient, or sender" },
-              date: { type: Type.STRING, description: "Date of transaction in YYYY-MM-DD" },
-              time: { type: Type.STRING, description: "Time of transaction" },
-              paymentMethod: { type: Type.STRING, description: "Method of payment e.g. Cash, Card, M-PESA" },
-              reference: { type: Type.STRING, description: "Receipt or reference number" },
-              type: { type: Type.STRING, description: "Either 'income' or 'expense'" },
-              purchasedItems: {
-                type: Type.ARRAY,
-                description: "List of itemized purchases, if available",
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    name: { type: Type.STRING, description: "Name of the item" },
-                    amount: { type: Type.NUMBER, description: "Price or amount of the item" }
-                  }
-                }
-              }
-            }
-          }
-        }
+        ]
       });
 
-      const text = response.text || "{}";
-      const data = JSON.parse(text);
+      const data = parseGeminiJson(response.text || "{}");
       if (data.date) {
         data.date = normalizeToIsoDate(data.date);
       }
       res.json(data);
     } catch (error: any) {
       if (isQuotaOrAuthError(error)) {
-        return res.status(401).json({ error: "API limit or permission error. Please verify your GEMINI_API_KEY." });
+        return res.status(401).json({ error: "Google AI prepayment credits are depleted or quota limit reached. Please verify your GEMINI_API_KEY in AI Studio (https://ai.studio/projects)." });
       }
       console.error("Gemini parse error:", error);
-      res.status(500).json({ error: error.message || "Failed to parse receipt" });
+      res.status(500).json({ error: formatExpressError(error, "Failed to parse receipt") });
     }
   });
 
@@ -197,16 +230,13 @@ async function startServer() {
       }
 
       if (!process.env.GEMINI_API_KEY) {
-        return res.status(401).json({ error: "API key is missing on the server. Please configure GEMINI_API_KEY." });
+        return res.status(401).json({ error: "GEMINI_API_KEY is missing on the server. Please configure GEMINI_API_KEY in Cloud Run or environment." });
       }
 
+      const cleanImage = cleanBase64Payload(image);
+
       const ai = new GoogleGenAI({
-        apiKey: process.env.GEMINI_API_KEY,
-        httpOptions: {
-          headers: {
-            'User-Agent': 'aistudio-build',
-          }
-        }
+        apiKey: process.env.GEMINI_API_KEY
       });
 
       const typesList = supportedTypes || "National ID, Passport, Drivers License, Medical Insurance, Hospital Card, KRA PIN, Vehicle Insurance, Employment Card, Students Card, Shopping Card, Business License, Tax Certificate, Birth Certificate, Contract, Incorporation Certificate";
@@ -214,44 +244,26 @@ async function startServer() {
       const response = await generateContentWithRetry(ai, 'gemini-2.5-flash', {
         contents: [
           {
-            text: `You are a world-class document OCR and structured data extraction engine. Carefully inspect the provided document image (ID, Passport, License, Card, Certificate, Tax Record, or Official Document).
+            text: `You are a document OCR engine. Inspect the provided document image and extract fields into a single valid JSON object with keys:
+- "documentType": Classify from [${typesList}] or short descriptive category
+- "documentNumber": Primary ID or document number (clean, no "ID:" prefix)
+- "expiryDate": Expiration date YYYY-MM-DD or ""
+- "issueDate": Issue date YYYY-MM-DD or ""
+- "fullName": Full legal name or ""
+- "suggestedTags": Array of 2-3 short tags e.g. ["Identification", "National ID"]
 
-Extract the following key fields accurately:
-1. "documentType": Classify using one of these values: [${typesList}]. If it is a different document, provide a short title-cased descriptive category name (e.g. "Work Permit", "Residence Card").
-2. "documentNumber": The primary document number, ID number, passport number, license ID, PIN code, or registration number. Cleanly remove prefixes like 'No.', 'ID:', 'DL:', 'PASSPORT NO.'.
-3. "expiryDate": The expiration / valid-until date. Strictly normalize to ISO format YYYY-MM-DD (e.g. 2028-09-30). If no expiration date exists or it is not visible, return "".
-4. "issueDate": The date of issue / date issued / valid-from date. Strictly normalize to ISO format YYYY-MM-DD. If not visible, return "".
-5. "fullName": The full legal name of the cardholder/owner as printed on the document. Return "" if not visible.
-6. "suggestedTags": 2 to 3 short relevant tags for organizing this document (e.g., ["National ID", "Identification"], ["Passport", "Travel"], ["Vehicle", "License"]).`
+Return ONLY the raw valid JSON object without markdown code blocks.`
           },
           {
             inlineData: {
-              data: image,
+              data: cleanImage,
               mimeType: mimeType
             }
           }
-        ],
-        config: {
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              documentType: { type: Type.STRING },
-              documentNumber: { type: Type.STRING },
-              expiryDate: { type: Type.STRING },
-              issueDate: { type: Type.STRING },
-              fullName: { type: Type.STRING },
-              suggestedTags: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING }
-              }
-            }
-          }
-        }
+        ]
       });
 
-      const text = response.text || "{}";
-      const data = JSON.parse(text);
+      const data = parseGeminiJson(response.text || "{}");
       
       if (data.expiryDate) {
         data.expiryDate = normalizeToIsoDate(data.expiryDate);
@@ -272,10 +284,10 @@ Extract the following key fields accurately:
       res.json(data);
     } catch (error: any) {
       if (isQuotaOrAuthError(error)) {
-        return res.status(401).json({ error: "API limit or permission error. Please verify your GEMINI_API_KEY." });
+        return res.status(401).json({ error: "Google AI prepayment credits are depleted or quota limit reached. Please verify your GEMINI_API_KEY in AI Studio (https://ai.studio/projects)." });
       }
       console.error("Gemini document scan error:", error);
-      res.status(500).json({ error: error.message || "Failed to scan document" });
+      res.status(500).json({ error: formatExpressError(error, "Failed to scan document") });
     }
   });
 
@@ -284,14 +296,11 @@ Extract the following key fields accurately:
       const { email, name } = req.body;
 
       if (!process.env.GEMINI_API_KEY) {
-        return res.status(401).json({ error: "API key is missing on the server. Please configure GEMINI_API_KEY." });
+        return res.status(401).json({ error: "GEMINI_API_KEY is missing on the server. Please configure GEMINI_API_KEY." });
       }
 
       const ai = new GoogleGenAI({
-        apiKey: process.env.GEMINI_API_KEY,
-        httpOptions: {
-          headers: { 'User-Agent': 'aistudio-build' }
-        }
+        apiKey: process.env.GEMINI_API_KEY
       });
       
       const searchQuery = `${name} ${email || ''}`.trim();
@@ -299,51 +308,31 @@ Extract the following key fields accurately:
       let response;
       try {
         response = await generateContentWithRetry(ai, 'gemini-2.5-flash', {
-          model: 'gemini-2.5-flash',
           contents: `Find public social media profile URLs and a public email address for "${searchQuery}". 
                      Look for LinkedIn, Twitter (X), GitHub, Instagram, Facebook, TikTok, SoundCloud, YouTube, and a personal Website.
                      Return ONLY a valid JSON object with keys: "linkedin", "twitter", "github", "instagram", "facebook", "website", "tiktok", "soundcloud", "youtube", "email".
-                     Values should be the full URL. If not found, use null.`,
-          config: {
-            tools: [{ googleSearch: {} }],
-            responseMimeType: 'application/json'
-          }
+                     Values should be the full URL. If not found, use null.`
         });
       } catch (searchError: any) {
         if (isQuotaOrAuthError(searchError)) {
-          // Fallback without search
           response = await generateContentWithRetry(ai, 'gemini-2.5-flash', {
-            model: 'gemini-2.5-flash',
             contents: `Find public social media profile URLs and a public email address for "${searchQuery}". 
                        Look for LinkedIn, Twitter (X), GitHub, Instagram, Facebook, TikTok, SoundCloud, YouTube, and a personal Website.
-                       Return ONLY a valid JSON object with keys: "linkedin", "twitter", "github", "instagram", "facebook", "website", "tiktok", "soundcloud", "youtube", "email".
-                       Values should be the full URL. If not found, use null.`,
-            config: {
-              responseMimeType: 'application/json'
-            }
+                       Return ONLY a valid JSON object with keys: "linkedin", "twitter", "github", "instagram", "facebook", "website", "tiktok", "soundcloud", "youtube", "email".`
           });
         } else {
           throw searchError;
         }
       }
 
-      const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks;
-      const sources = chunks
-        ? chunks.map((chunk: any) => chunk.web ? { title: chunk.web.title, uri: chunk.web.uri } : null).filter(Boolean)
-        : [];
-
-      const data = JSON.parse(response.text || '{}');
-      res.json({ data, sources });
+      const data = parseGeminiJson(response.text || '{}');
+      res.json({ data, sources: [] });
     } catch (error: any) {
       if (isQuotaOrAuthError(error)) {
-        return res.status(401).json({ error: "API limit or permission error. Please verify your GEMINI_API_KEY." });
+        return res.status(401).json({ error: "Google AI prepayment credits are depleted or quota limit reached. Please verify your GEMINI_API_KEY in AI Studio (https://ai.studio/projects)." });
       }
       console.error("Gemini discover error:", error);
-      let errMsg = "Failed to discover socials";
-      if (error?.message) {
-        errMsg = error.message;
-      }
-      res.status(500).json({ error: errMsg });
+      res.status(500).json({ error: error?.message || "Failed to discover socials" });
     }
   });
 
@@ -355,16 +344,14 @@ Extract the following key fields accurately:
       }
 
       if (!process.env.GEMINI_API_KEY) {
-        return res.status(401).json({ error: "API key is missing on the server. Please configure GEMINI_API_KEY." });
+        return res.status(401).json({ error: "GEMINI_API_KEY is missing on the server. Please configure GEMINI_API_KEY." });
       }
 
       const ai = new GoogleGenAI({
-        apiKey: process.env.GEMINI_API_KEY,
-        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
+        apiKey: process.env.GEMINI_API_KEY
       });
 
       const response = await generateContentWithRetry(ai, 'gemini-2.5-flash', {
-        model: 'gemini-2.5-flash',
         contents: `You are a financial AI assistant.
 Here are the user's transaction records (both income and expenses): ${JSON.stringify(contextData || [])}.
 
@@ -378,10 +365,10 @@ Be concise, analytical, and helpful. Do not use markdown headers larger than h3.
       res.json({ answer: response.text || "No analysis available." });
     } catch (error: any) {
       if (isQuotaOrAuthError(error)) {
-        return res.status(401).json({ error: "API limit or permission error. Please verify your GEMINI_API_KEY." });
+        return res.status(401).json({ error: "Google AI prepayment credits are depleted or quota limit reached. Please verify your GEMINI_API_KEY in AI Studio (https://ai.studio/projects)." });
       }
       console.error("Gemini finances error:", error);
-      res.status(500).json({ error: error.message || "Failed to analyze finances" });
+      res.status(500).json({ error: error?.message || "Failed to analyze finances" });
     }
   });
 
@@ -393,16 +380,14 @@ Be concise, analytical, and helpful. Do not use markdown headers larger than h3.
       }
 
       if (!process.env.GEMINI_API_KEY) {
-        return res.status(401).json({ error: "API key is missing on the server. Please configure GEMINI_API_KEY." });
+        return res.status(401).json({ error: "GEMINI_API_KEY is missing on the server. Please configure GEMINI_API_KEY." });
       }
 
       const ai = new GoogleGenAI({
-        apiKey: process.env.GEMINI_API_KEY,
-        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
+        apiKey: process.env.GEMINI_API_KEY
       });
 
       const response = await generateContentWithRetry(ai, 'gemini-2.5-flash', {
-        model: 'gemini-2.5-flash',
         contents: `You are a personal journal assistant.
 Here are the user's journal entries: ${JSON.stringify(contextData || [])}.
 
@@ -417,10 +402,10 @@ Keep it concise and helpful.`
       res.json({ answer: response.text || "No insights found." });
     } catch (error: any) {
       if (isQuotaOrAuthError(error)) {
-        return res.status(401).json({ error: "API limit or permission error. Please verify your GEMINI_API_KEY." });
+        return res.status(401).json({ error: "Google AI prepayment credits are depleted or quota limit reached. Please verify your GEMINI_API_KEY in AI Studio (https://ai.studio/projects)." });
       }
       console.error("Gemini journal error:", error);
-      res.status(500).json({ error: error.message || "Failed to analyze journal" });
+      res.status(500).json({ error: error?.message || "Failed to analyze journal" });
     }
   });
 
@@ -432,31 +417,30 @@ Keep it concise and helpful.`
       }
 
       if (!process.env.GEMINI_API_KEY) {
-        return res.status(401).json({ error: "API key is missing on the server. Please configure GEMINI_API_KEY." });
+        return res.status(401).json({ error: "GEMINI_API_KEY is missing on the server. Please configure GEMINI_API_KEY." });
       }
 
+      const cleanAudio = cleanBase64Payload(audio);
+
       const ai = new GoogleGenAI({
-        apiKey: process.env.GEMINI_API_KEY,
-        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
+        apiKey: process.env.GEMINI_API_KEY
       });
 
       const response = await generateContentWithRetry(ai, 'gemini-2.5-flash', {
-        model: 'gemini-2.5-flash',
         contents: [
-          { inlineData: { mimeType: mimeType || 'audio/webm', data: audio } },
+          { inlineData: { mimeType: mimeType || 'audio/webm', data: cleanAudio } },
           { text: "Listen to the user. If they say 'Hey Wallet' AND ask to scan, extract, or read the document details, return JSON { action: 'SCAN' }. Otherwise return { action: 'NONE' }." }
-        ],
-        config: { responseMimeType: 'application/json' }
+        ]
       });
 
-      const result = JSON.parse(response.text || '{}');
+      const result = parseGeminiJson(response.text || '{}');
       res.json(result);
     } catch (error: any) {
       if (isQuotaOrAuthError(error)) {
-        return res.status(401).json({ error: "API limit or permission error. Please verify your GEMINI_API_KEY." });
+        return res.status(401).json({ error: "Google AI prepayment credits are depleted or quota limit reached. Please verify your GEMINI_API_KEY in AI Studio (https://ai.studio/projects)." });
       }
       console.error("Gemini voice error:", error);
-      res.status(500).json({ error: error.message || "Failed to process voice" });
+      res.status(500).json({ error: error?.message || "Failed to process voice" });
     }
   });
 

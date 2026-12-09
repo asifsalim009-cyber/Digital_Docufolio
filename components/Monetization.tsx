@@ -26,14 +26,15 @@ import {
   FileCheck,
   ExternalLink
 } from 'lucide-react';
-import { SubscriptionPlan } from '../types';
+import { SubscriptionPlan, UserProfile } from '../types';
 import { Capacitor } from '@capacitor/core';
 import GooglePayButton from '@google-pay/button-react';
 import { downloadFileHelper } from '../downloadFileHelper';
 
 interface MonetizationProps {
   currentPlan: SubscriptionPlan;
-  onUpgrade: (plan: SubscriptionPlan) => void;
+  profile?: UserProfile;
+  onUpgrade: (plan: SubscriptionPlan, includeDesktopAddon?: boolean) => void;
 }
 
 interface PlanItem {
@@ -52,7 +53,7 @@ interface PlanItem {
   notIncluded?: string[];
 }
 
-const Monetization: React.FC<MonetizationProps> = ({ currentPlan, onUpgrade }) => {
+const Monetization: React.FC<MonetizationProps> = ({ currentPlan, profile, onUpgrade }) => {
 
   const isAndroid = Capacitor.getPlatform() === 'android';
 
@@ -61,6 +62,7 @@ const Monetization: React.FC<MonetizationProps> = ({ currentPlan, onUpgrade }) =
   const [showMpesaModal, setShowMpesaModal] = useState(false);
   const [showUnderDevModal, setShowUnderDevModal] = useState(false);
   const [selectedPlan, setSelectedPlan] = useState<PlanItem | null>(null);
+  const [includeDesktopAddon, setIncludeDesktopAddon] = useState(false);
   const [phoneNumber, setPhoneNumber] = useState('254');
   const [paymentStatus, setPaymentStatus] = useState<'idle' | 'processing' | 'success'>('idle');
   const [showComparison, setShowComparison] = useState(false);
@@ -188,12 +190,12 @@ const Monetization: React.FC<MonetizationProps> = ({ currentPlan, onUpgrade }) =
   const windowsPlans: PlanItem[] = [
     {
       id: SubscriptionPlan.WINDOWS_INDIVIDUAL,
-      name: "Windows Individual",
+      name: "Digital DocuFolio for Windows",
       badge: "Desktop Native",
       badgeColor: "bg-blue-500/10 text-blue-600 border border-blue-500/20",
       popular: true,
       accentBorder: "border-blue-400 ring-2 ring-blue-400/20 shadow-xl",
-      price: { monthly: "KES 1,500/mo", yearly: "KES 15,000/yr", monthlyNum: 1500, yearlyNum: 15000 },
+      price: { monthly: "Free Download", yearly: "Free Download", monthlyNum: 0, yearlyNum: 0 },
       description: "Full offline native Windows application with hardware scanner integration.",
       icon: <Monitor className="text-blue-500" size={24} />,
       iconBg: "bg-blue-500/10 text-blue-600",
@@ -204,8 +206,7 @@ const Monetization: React.FC<MonetizationProps> = ({ currentPlan, onUpgrade }) =
         "Hardware USB/TWAIN Flatbed Scanner Direct Capture",
         "System Tray Fast-Capture & Windows Global Hotkeys",
         "Instant Biometric Windows Hello & PIN Login",
-        "Automatic Cloud Sync to Web & Mobile",
-        "Includes All Web Premium & Pro Features"
+        "Automatic Cloud Sync to Web & Mobile"
       ]
     },
     {
@@ -233,6 +234,10 @@ const Monetization: React.FC<MonetizationProps> = ({ currentPlan, onUpgrade }) =
   const currentDisplayPlans = platformTab === 'cloud' ? cloudPlans : windowsPlans;
 
   const handleSelectPlan = (plan: PlanItem) => {
+    if (plan.id === SubscriptionPlan.WINDOWS_INDIVIDUAL) {
+      triggerDownloadExe();
+      return;
+    }
     if (plan.id === currentPlan) return;
     if (plan.id === SubscriptionPlan.BASIC) return;
 
@@ -242,10 +247,26 @@ const Monetization: React.FC<MonetizationProps> = ({ currentPlan, onUpgrade }) =
     }
 
     setSelectedPlan(plan);
+    setIncludeDesktopAddon(false);
     setShowMpesaModal(true);
     setPaymentStatus('idle');
     setPhoneNumber('254');
   };
+
+  const isProOrEliteSelected = selectedPlan?.id === SubscriptionPlan.PRO || selectedPlan?.id === SubscriptionPlan.ELITE;
+  const desktopAddonCost = (isProOrEliteSelected && includeDesktopAddon)
+    ? (billingCycle === 'yearly' ? 5000 : 500)
+    : 0;
+
+  const basePriceNum = selectedPlan
+    ? (billingCycle === 'yearly' ? selectedPlan.price.yearlyNum : selectedPlan.price.monthlyNum)
+    : 0;
+
+  const totalCalculatedNum = basePriceNum + desktopAddonCost;
+
+  const formattedTotalDisplay = selectedPlan
+    ? (billingCycle === 'yearly' ? `KES ${totalCalculatedNum.toLocaleString()}/yr` : `KES ${totalCalculatedNum.toLocaleString()}/mo`)
+    : '';
 
   const handleMpesaPay = () => {
     if (!phoneNumber || phoneNumber.length < 10) return;
@@ -255,7 +276,7 @@ const Monetization: React.FC<MonetizationProps> = ({ currentPlan, onUpgrade }) =
       setPaymentStatus('success');
       setTimeout(() => {
         if (selectedPlan) {
-          onUpgrade(selectedPlan.id);
+          onUpgrade(selectedPlan.id, includeDesktopAddon);
         }
         setShowMpesaModal(false);
       }, 2200);
@@ -264,8 +285,41 @@ const Monetization: React.FC<MonetizationProps> = ({ currentPlan, onUpgrade }) =
 
   const OFFICIAL_WINDOWS_URL = 'https://aeroscankenya.co.ke/docufolio';
 
-  const triggerDownloadExe = () => {
-    window.open(OFFICIAL_WINDOWS_URL, '_blank', 'noopener,noreferrer');
+  const isProOrElite = (
+    profile?.hasWindowsDesktopAddon === true ||
+    currentPlan === SubscriptionPlan.PRO ||
+    currentPlan === SubscriptionPlan.ELITE ||
+    currentPlan === SubscriptionPlan.BUSINESS ||
+    currentPlan === SubscriptionPlan.WINDOWS_INDIVIDUAL ||
+    currentPlan === SubscriptionPlan.WINDOWS_BUSINESS ||
+    profile?.plan === SubscriptionPlan.PRO ||
+    profile?.plan === SubscriptionPlan.ELITE ||
+    profile?.plan === SubscriptionPlan.BUSINESS ||
+    profile?.plan === SubscriptionPlan.WINDOWS_INDIVIDUAL ||
+    profile?.plan === SubscriptionPlan.WINDOWS_BUSINESS
+  ) && (profile ? profile.subscriptionStatus === 'active' : true);
+
+  const triggerDownloadExe = (e?: React.MouseEvent) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+
+    if (!isProOrElite) {
+      alert("The Windows Desktop (.exe) Installer is an exclusive Pro & Elite feature (Starting at KES 1,000/mo). Please upgrade your subscription to Pro or Elite to download and access the Windows edition.");
+      setPlatformTab('cloud');
+      return;
+    }
+
+    try {
+      window.open(OFFICIAL_WINDOWS_URL, '_system');
+    } catch (_) {}
+    try {
+      window.open(OFFICIAL_WINDOWS_URL, '_blank', 'noopener,noreferrer');
+    } catch (_) {}
+    try {
+      window.location.href = OFFICIAL_WINDOWS_URL;
+    } catch (_) {}
   };
 
   const faqs = [
@@ -274,8 +328,8 @@ const Monetization: React.FC<MonetizationProps> = ({ currentPlan, onUpgrade }) =
       a: isAndroid ? "When you select your plan and click 'Pay Now', the standard Google Play Billing popup will appear. You can pay securely using the payment methods linked to your Google account." : "When you select your plan and click 'Pay Now', an instant M-PESA STK push prompt will appear directly on your phone. Simply enter your M-PESA PIN to confirm the payment, and your subscription activates automatically within seconds."
     },
     {
-      q: "How do I install and activate the Windows Desktop version?",
-      a: "You can download the Windows installer (.exe) directly from our official portal at https://aeroscankenya.co.ke/docufolio. After downloading and running the setup, upgrade to Windows Individual to activate your license and unlock native hardware flatbed/USB scanning, AES-256 local database encryption, and automatic desktop background sync."
+      q: "How do I install the Windows Desktop version?",
+      a: "You can download the Windows installer (.exe) directly from our official portal at https://aeroscankenya.co.ke/docufolio. Running the setup unlocks native hardware flatbed/USB scanning, local database encryption, and automatic desktop background sync."
     },
     {
       q: "Can I switch or cancel my plan anytime?",
@@ -374,22 +428,16 @@ const Monetization: React.FC<MonetizationProps> = ({ currentPlan, onUpgrade }) =
               </p>
             </div>
             <div className="flex flex-col sm:flex-row items-center gap-3 w-full md:w-auto">
-              <button
-                onClick={() => handleSelectPlan(windowsPlans[0])}
-                className="w-full sm:w-auto flex items-center justify-center gap-2 px-5 py-3.5 bg-gradient-to-r from-amber-400 to-amber-500 hover:from-amber-500 hover:to-amber-600 text-forest-950 font-extrabold rounded-2xl text-sm shadow-lg shadow-amber-500/25 transition-all transform hover:-translate-y-0.5"
-              >
-                <Sparkles size={17} className="text-forest-950" />
-                <span>Upgrade to Windows Individual</span>
-              </button>
               <a
                 href={OFFICIAL_WINDOWS_URL}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="w-full sm:w-auto flex items-center justify-center gap-2 px-5 py-3.5 bg-white hover:bg-blue-50 text-blue-900 rounded-2xl font-bold text-sm shadow-lg transition-all transform hover:-translate-y-0.5"
+                onClick={(e) => triggerDownloadExe(e)}
+                className="w-full sm:w-auto flex items-center justify-center gap-2 px-6 py-3.5 bg-white hover:bg-blue-50 text-blue-900 rounded-2xl font-extrabold text-sm shadow-lg transition-all transform hover:-translate-y-0.5 cursor-pointer"
               >
-                <Download size={17} className="text-blue-600" />
+                <Download size={18} className="text-blue-600" />
                 <span>Download Windows (.exe)</span>
-                <ExternalLink size={14} className="text-blue-500" />
+                <ExternalLink size={15} className="text-blue-500" />
               </a>
             </div>
           </div>
@@ -482,51 +530,51 @@ const Monetization: React.FC<MonetizationProps> = ({ currentPlan, onUpgrade }) =
               </div>
 
               {/* Action Button */}
-              <button
-                onClick={() => handleSelectPlan(plan)}
-                disabled={isCurrent || plan.id === SubscriptionPlan.BASIC}
-                className={`
-                  w-full py-3.5 rounded-2xl font-bold text-xs sm:text-sm transition-all duration-200 flex items-center justify-center gap-2
-                  ${isCurrent 
-                    ? 'bg-sand-200 text-forest-500 cursor-not-allowed' 
-                    : plan.id === SubscriptionPlan.BASIC
-                      ? 'bg-sand-100 text-forest-600 cursor-default'
-                      : plan.btnStyle
-                  }
-                `}
-              >
-                {isCurrent ? (
-                  <>
-                    <CheckCircle2 size={16} />
-                    <span>Current Active Plan</span>
-                  </>
-                ) : plan.id === SubscriptionPlan.BASIC ? (
-                  <span>Included Free</span>
-                ) : plan.id === SubscriptionPlan.BUSINESS || plan.id === SubscriptionPlan.WINDOWS_BUSINESS ? (
-                  <>
-                    <span>Under Development</span>
-                    <Sparkles size={14} className="text-amber-300" />
-                  </>
-                ) : (
-                  <>
-                    <span>Upgrade to {plan.name}</span>
-                    <ArrowRight size={14} />
-                  </>
-                )}
-              </button>
-
-              {/* Direct Windows (.exe) Download Link for Windows Individual */}
-              {plan.id === SubscriptionPlan.WINDOWS_INDIVIDUAL && (
+              {plan.id === SubscriptionPlan.WINDOWS_INDIVIDUAL ? (
                 <a
                   href={OFFICIAL_WINDOWS_URL}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="mt-2.5 w-full py-2.5 rounded-xl border border-blue-200 bg-blue-50/70 hover:bg-blue-100 text-blue-900 font-bold text-xs transition-colors flex items-center justify-center gap-2 shadow-xs"
+                  onClick={(e) => triggerDownloadExe(e)}
+                  className={`w-full py-3.5 rounded-2xl font-bold text-xs sm:text-sm transition-all duration-200 flex items-center justify-center gap-2 cursor-pointer ${plan.btnStyle}`}
                 >
-                  <Download size={14} className="text-blue-600" />
+                  <Download size={16} />
                   <span>Download Windows (.exe)</span>
-                  <ExternalLink size={13} className="text-blue-500" />
+                  <ExternalLink size={14} />
                 </a>
+              ) : (
+                <button
+                  onClick={() => handleSelectPlan(plan)}
+                  disabled={isCurrent || plan.id === SubscriptionPlan.BASIC}
+                  className={`
+                    w-full py-3.5 rounded-2xl font-bold text-xs sm:text-sm transition-all duration-200 flex items-center justify-center gap-2
+                    ${isCurrent
+                      ? 'bg-sand-200 text-forest-500 cursor-not-allowed'
+                      : plan.id === SubscriptionPlan.BASIC
+                        ? 'bg-sand-100 text-forest-600 cursor-default'
+                        : plan.btnStyle
+                    }
+                  `}
+                >
+                  {isCurrent ? (
+                    <>
+                      <CheckCircle2 size={16} />
+                      <span>Current Active Plan</span>
+                    </>
+                  ) : plan.id === SubscriptionPlan.BASIC ? (
+                    <span>Included Free</span>
+                  ) : plan.id === SubscriptionPlan.BUSINESS || plan.id === SubscriptionPlan.WINDOWS_BUSINESS ? (
+                    <>
+                      <span>Under Development</span>
+                      <Sparkles size={14} className="text-amber-300" />
+                    </>
+                  ) : (
+                    <>
+                      <span>Upgrade to {plan.name}</span>
+                      <ArrowRight size={14} />
+                    </>
+                  )}
+                </button>
               )}
             </div>
           );
@@ -704,13 +752,37 @@ const Monetization: React.FC<MonetizationProps> = ({ currentPlan, onUpgrade }) =
                 Upgrading to <strong className="text-forest-900">{selectedPlan.name}</strong> ({billingCycle}) {isAndroid && 'via Google Play'}
               </p>
               <div className="mt-3 inline-block px-4 py-1.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 font-extrabold text-sm">
-                Total: {billingCycle === 'yearly' ? selectedPlan.price.yearly : selectedPlan.price.monthly}
+                Total: {formattedTotalDisplay}
               </div>
             </div>
 
             <div className="p-8 pt-4">
               {paymentStatus === 'idle' && (
                 <div className="space-y-5">
+                  {/* Pro & Elite Desktop Edition Addon Checkbox */}
+                  {isProOrEliteSelected && (
+                    <div className="p-3.5 bg-blue-50/90 border border-blue-200/90 rounded-2xl flex items-center justify-between gap-3 text-left">
+                      <div className="flex items-start gap-2.5">
+                        <input
+                          type="checkbox"
+                          id="desktopAddonCheck"
+                          checked={includeDesktopAddon}
+                          onChange={(e) => setIncludeDesktopAddon(e.target.checked)}
+                          className="mt-0.5 w-4 h-4 text-blue-600 rounded focus:ring-blue-500 border-sand-300 cursor-pointer"
+                        />
+                        <label htmlFor="desktopAddonCheck" className="text-xs text-blue-950 cursor-pointer select-none">
+                          <span className="font-bold block text-blue-900">Include Windows Desktop Edition (.exe)</span>
+                          <span className="text-[11px] text-blue-700">
+                            {billingCycle === 'yearly' ? '+ KES 5,000/year (Save 2 months)' : '+ KES 500/month'}
+                          </span>
+                        </label>
+                      </div>
+                      <div className="px-2 py-1 bg-blue-100/90 text-blue-800 rounded-md text-[10px] font-extrabold uppercase shrink-0">
+                        +500/mo
+                      </div>
+                    </div>
+                  )}
+
                   <div>
                     <label className="block text-xs font-bold text-forest-700 uppercase tracking-wider mb-2">
                       {isAndroid ? 'Confirm Google Account ID / Phone' : 'M-PESA Registered Phone Number'}
@@ -740,7 +812,7 @@ const Monetization: React.FC<MonetizationProps> = ({ currentPlan, onUpgrade }) =
                   <div className="w-full mt-6 flex flex-col items-center">
                     <p className="text-xs text-forest-500 font-bold mb-3 text-center">
                       Or pay with Google Pay<br/>
-                      <span className="font-normal text-forest-400">(Converted to USD at ~130 KES/USD): ${((billingCycle === 'yearly' ? selectedPlan.price.yearlyNum : selectedPlan.price.monthlyNum) / 130).toFixed(2)}</span>
+                      <span className="font-normal text-forest-400">(Converted to USD at ~130 KES/USD): ${(totalCalculatedNum / 130).toFixed(2)}</span>
                     </p>
                     <GooglePayButton
                       environment="PRODUCTION"
@@ -770,7 +842,7 @@ const Monetization: React.FC<MonetizationProps> = ({ currentPlan, onUpgrade }) =
                         transactionInfo: {
                           totalPriceStatus: 'FINAL',
                           totalPriceLabel: 'Total',
-                          totalPrice: ((billingCycle === 'yearly' ? selectedPlan.price.yearlyNum : selectedPlan.price.monthlyNum) / 130).toFixed(2),
+                          totalPrice: (totalCalculatedNum / 130).toFixed(2),
                           currencyCode: 'USD',
                           countryCode: 'KE',
                         },
@@ -782,7 +854,7 @@ const Monetization: React.FC<MonetizationProps> = ({ currentPlan, onUpgrade }) =
                            setPaymentStatus('success');
                            setTimeout(() => {
                              if (selectedPlan) {
-                               onUpgrade(selectedPlan.id);
+                               onUpgrade(selectedPlan.id, includeDesktopAddon);
                              }
                              setShowMpesaModal(false);
                            }, 2200);
@@ -884,24 +956,16 @@ const Monetization: React.FC<MonetizationProps> = ({ currentPlan, onUpgrade }) =
                   href={OFFICIAL_WINDOWS_URL}
                   target="_blank"
                   rel="noopener noreferrer"
-                  onClick={() => setShowDownloadModal(false)}
-                  className="w-full py-3.5 bg-blue-600 hover:bg-blue-700 text-white rounded-2xl font-bold shadow-lg shadow-blue-600/30 transition-all text-sm sm:text-base flex items-center justify-center gap-2.5"
+                  onClick={(e) => {
+                    triggerDownloadExe(e);
+                    setShowDownloadModal(false);
+                  }}
+                  className="w-full py-3.5 bg-blue-600 hover:bg-blue-700 text-white rounded-2xl font-bold shadow-lg shadow-blue-600/30 transition-all text-sm sm:text-base flex items-center justify-center gap-2.5 cursor-pointer"
                 >
                   <Download size={18} />
                   <span>Download Windows (.exe)</span>
                   <ExternalLink size={16} className="opacity-80" />
                 </a>
-
-                <button
-                  onClick={() => {
-                    setShowDownloadModal(false);
-                    handleSelectPlan(windowsPlans[0]);
-                  }}
-                  className="w-full py-3 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 rounded-2xl font-bold transition-all text-xs sm:text-sm flex items-center justify-center gap-2 shadow-xs"
-                >
-                  <Sparkles size={16} className="text-amber-600" />
-                  <span>Upgrade to Windows Individual</span>
-                </button>
               </div>
             </div>
           </div>

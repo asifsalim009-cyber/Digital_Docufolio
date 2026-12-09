@@ -1,16 +1,10 @@
-.gcloudignore
 .git
-.git/**
+.idea
+.vscode
 node_modules
-node_modules/**
 dist
-dist/**
 android
-android/**
 ios
-.ios
-ios/**
-*.zip
 *.apk
 *.aab
 *.jks
@@ -18,5 +12,3 @@ ios/**
 .env
 .env.*
 !.env.example
-.idea
-.vscode

@@ -440,6 +440,7 @@ const Settings: React.FC<SettingsProps> = ({
           
           <Monetization 
             currentPlan={profile.plan || SubscriptionPlan.BASIC}
+            profile={profile}
             onUpgrade={onUpgrade || (() => {})}
           />
         </div>
@@ -574,28 +575,35 @@ const Settings: React.FC<SettingsProps> = ({
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto justify-center">
-                      <button
-                        onClick={() => {
-                          if (onUpgrade) {
-                            onUpgrade(SubscriptionPlan.WINDOWS_INDIVIDUAL);
-                          } else {
-                            setActiveTab('plan');
-                          }
-                        }}
-                        className="px-4 py-2 bg-gradient-to-r from-amber-400 to-amber-500 hover:from-amber-500 hover:to-amber-600 text-forest-950 rounded-xl text-xs font-extrabold shadow-sm flex items-center gap-1.5 transition-all"
-                      >
-                        <Sparkles size={14} className="text-forest-950" />
-                        <span>Upgrade to Windows Individual</span>
-                      </button>
                       <a
                         href="https://aeroscankenya.co.ke/docufolio"
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="px-4 py-2 bg-white hover:bg-blue-50 text-blue-900 rounded-xl text-xs font-bold shadow-sm flex items-center gap-1.5 transition-all"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          const isPaidActive = Boolean(profile?.subscriptionStatus === 'active');
+                          const isProOrElite = isPaidActive && (
+                            profile?.plan === SubscriptionPlan.PRO ||
+                            profile?.plan === SubscriptionPlan.ELITE ||
+                            profile?.plan === SubscriptionPlan.BUSINESS ||
+                            profile?.plan === SubscriptionPlan.WINDOWS_INDIVIDUAL ||
+                            profile?.plan === SubscriptionPlan.WINDOWS_BUSINESS
+                          );
+                          if (!isProOrElite) {
+                            alert("The Windows Desktop (.exe) Installer is an exclusive Pro & Elite feature (Starting at KES 1,000/mo). Please upgrade your subscription to Pro or Elite to download and access the Windows edition.");
+                            setActiveTab('plan');
+                            return;
+                          }
+                          const url = 'https://aeroscankenya.co.ke/docufolio';
+                          try { window.open(url, '_system'); } catch (_) {}
+                          try { window.open(url, '_blank', 'noopener,noreferrer'); } catch (_) {}
+                          try { window.location.href = url; } catch (_) {}
+                        }}
+                        className="px-5 py-2.5 bg-white hover:bg-blue-50 text-blue-900 rounded-xl text-xs font-extrabold shadow-sm flex items-center gap-1.5 transition-all cursor-pointer"
                       >
-                        <Download size={14} className="text-blue-600" />
+                        <Download size={15} className="text-blue-600" />
                         <span>Download Windows (.exe)</span>
-                        <ExternalLink size={12} className="text-blue-400" />
+                        <ExternalLink size={13} className="text-blue-400" />
                       </a>
                     </div>
                   </div>

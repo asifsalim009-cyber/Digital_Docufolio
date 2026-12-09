@@ -179,7 +179,7 @@ const Expenditures: React.FC<ExpendituresProps> = ({
     }
   };
 
-  const compressImageForScan = (dataUrl: string, maxWidth = 1200, maxHeight = 1200, quality = 0.85): Promise<{ base64Data: string; mimeType: string }> => {
+  const compressImageForScan = (dataUrl: string, maxWidth = 700, maxHeight = 700, quality = 0.60): Promise<{ base64Data: string; mimeType: string }> => {
     return new Promise((resolve) => {
       const parts = dataUrl.split(',');
       const rawData = parts.length > 1 ? parts[1] : parts[0];
